@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; style-src 'self' 'unsafe-inline'; script-src 'self'">
+<title>Capture Claude - 録画中</title>
+<style>
+  html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif; user-select: none; }
+  .bar {
+    position: fixed; inset: 4px; border-radius: 14px; background: rgba(22, 22, 26, .94); color: #fff;
+    display: flex; align-items: center; gap: 8px; padding: 0 8px 0 12px; -webkit-app-region: drag;
+    box-shadow: 0 6px 20px rgba(0,0,0,.35); border: 1px solid rgba(255,255,255,.08);
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: #e5484d; animation: blink 1s steps(2) infinite; flex: none; }
+  .paused .dot { animation: none; background: #f5a524; }
+  @keyframes blink { 50% { opacity: .25; } }
+  .time { font-variant-numeric: tabular-nums; font-size: 15px; font-weight: 600; min-width: 46px; }
+  .info { font-size: 11px; color: #aaa; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  button {
+    -webkit-app-region: no-drag; border: 0; border-radius: 9px; height: 32px; padding: 0 11px; font: inherit; font-size: 12px;
+    color: #fff; background: rgba(255,255,255,.1); cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+  }
+  button:hover { background: rgba(255,255,255,.18); }
+  button.stop { background: #e5484d; }
+  button.stop:hover { background: #f0585d; }
+  button svg { width: 14px; height: 14px; }
+  video, canvas { display: none; }
+</style>
+</head>
+<body>
+  <div class="bar" id="bar">
+    <span class="dot"></span>
+    <span class="time" id="time">0:00</span>
+    <span class="info" id="info">準備中…</span>
+    <button id="pause" title="一時停止 / 再開"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg><span>一時停止</span></button>
+    <button id="stop" class="stop" title="停止して添付 (Ctrl+Shift+0)"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>停止</button>
+    <button id="cancel" title="破棄"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <video id="v" muted playsinline></video>
+  <script src="recorder.js"></script>
+</body>
+</html>
