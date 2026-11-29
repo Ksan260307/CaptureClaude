@@ -127,22 +127,42 @@
     } catch (e) { api.error(e.message); }
   }
 
-  $('pause').addEventListener('click', () => {
-    if (!recorder) return;
-    paused = !paused;
+  function setPaused(p) {
+    if (!recorder || finished || p === paused) return;
+    paused = p;
     if (paused) recorder.pause(); else recorder.resume();
     document.getElementById('bar').classList.toggle('paused', paused);
     $('pause').querySelector('span').textContent = paused ? '再開' : '一時停止';
-  });
-  $('stop').addEventListener('click', stop);
-  $('cancel').addEventListener('click', () => {
+    reportState();
+  }
+
+  function cancel() {
     if (finished) return;
     finished = true;
     try { if (recorder && recorder.state !== 'inactive') { recorder.onstop = null; recorder.stop(); } } catch { /* ignore */ }
     cleanup();
     api.finished({ cancelled: true });
-  });
-  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') $('cancel').click(); });
+  }
+
+  // 状態をメインプロセスへ通知（API の録画ステータス用）
+  let lastReport = '';
+  function reportState() {
+    const st = { paused, elapsed: Math.round(elapsed * 10) / 10, frames: frames.length, ready: !!recorder, width: crop ? crop.w : 0, height: crop ? crop.h : 0 };
+    const key = JSON.stringify(st);
+    if (key !== lastReport) { lastReport = key; api.state(st); }
+  }
+  setInterval(() => { if (!finished) reportState(); }, 1000);
+
+  $('pause').addEventListener('click', () => setPaused(!paused));
+  $('stop').addEventListener('click', stop);
+  $('cancel').addEventListener('click', cancel);
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') cancel(); });
   window.overlayApi.recorder.onInit(start);
-  window.overlayApi.recorder.onStop(stop);
+  window.overlayApi.recorder.onCommand((cmd) => {
+    if (cmd === 'stop') stop();
+    else if (cmd === 'cancel') cancel();
+    else if (cmd === 'pause') setPaused(true);
+    else if (cmd === 'resume') setPaused(false);
+    else if (cmd === 'toggle') setPaused(!paused);
+  });
 })();

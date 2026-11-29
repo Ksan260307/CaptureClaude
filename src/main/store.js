@@ -58,6 +58,10 @@ function defaults() {
     },
     templates: DEFAULT_TEMPLATES,
     windowBounds: null,
+    // ローカル API（127.0.0.1 のみ）
+    apiEnabled: true,
+    apiPort: 47823,
+    apiToken: '',
   };
 }
 
@@ -87,7 +91,7 @@ class Store {
   }
 
   reset() {
-    const keep = { windowBounds: this.data.windowBounds, recentCwds: this.data.recentCwds };
+    const keep = { windowBounds: this.data.windowBounds, recentCwds: this.data.recentCwds, apiToken: this.data.apiToken };
     this.data = { ...defaults(), ...keep };
     this.save();
     return this.data;

@@ -1,5 +1,10 @@
 'use strict';
 // 画面キャプチャ: スクリーンショット取得、範囲選択オーバーレイ、録画用ウィンドウ群
+//
+// すべてのキャプチャ操作は結果を返す（UI からも API からも同じ関数を使う）。
+//   opts.api   : true なら終了後にウィンドウを勝手に前面へ出さない（元が表示中なら戻すだけ）
+//   opts.delay : 遅延秒数（未指定なら設定値）
+//   opts.raw   : true なら添付せず { dataUrl, meta } を返す
 const path = require('path');
 const { BrowserWindow, desktopCapturer, screen, session } = require('electron');
 
@@ -7,6 +12,10 @@ const PRELOAD_OVERLAY = path.join(__dirname, '..', 'preload', 'overlay-preload.j
 const OVERLAY_DIR = path.join(__dirname, '..', 'overlay');
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+class CaptureError extends Error {
+  constructor(message, status = 400) { super(message); this.status = status; }
+}
 
 /** 全ディスプレイのスクリーンショットをネイティブ解像度で取得 */
 async function grabScreens() {
@@ -51,20 +60,46 @@ function cropImage(image, display, rect) {
   return image.crop(r);
 }
 
+/** displayId（省略時は主ディスプレイ）と矩形を検証して { display, rect } を返す */
+function resolveRegion(region) {
+  const displays = screen.getAllDisplays();
+  const display = region && region.displayId != null
+    ? displays.find(d => String(d.id) === String(region.displayId))
+    : screen.getPrimaryDisplay();
+  if (!display) throw new CaptureError('指定されたディスプレイが見つかりません: ' + region.displayId, 404);
+  const src = (region && region.rect) || region || {};
+  const full = { x: 0, y: 0, width: display.bounds.width, height: display.bounds.height };
+  const rect = src.width != null ? {
+    x: Math.max(0, Math.round(Number(src.x) || 0)), y: Math.max(0, Math.round(Number(src.y) || 0)),
+    width: Math.round(Number(src.width)), height: Math.round(Number(src.height)),
+  } : full;
+  rect.width = Math.min(rect.width, display.bounds.width - rect.x);
+  rect.height = Math.min(rect.height, display.bounds.height - rect.y);
+  if (!(rect.width >= 2 && rect.height >= 2)) throw new CaptureError('矩形が不正です（ディスプレイの範囲内で width/height を指定してください）');
+  return { display, rect };
+}
+
 class CaptureController {
-  constructor({ getMainWindow, store, onImage, onRecordRequest, onStatus }) {
+  /**
+   * @param {object} deps
+   * @param {(dataUrl: string, meta: object) => Promise<object>} deps.onImage 画像を添付し、添付情報を返す
+   * @param {(status: object) => void} deps.onStatus
+   */
+  constructor({ getMainWindow, store, onImage, onStatus }) {
     this.getMainWindow = getMainWindow;
     this.store = store;
-    this.onImage = onImage; // (dataUrl, meta) => void
-    this.onRecordRequest = onRecordRequest; // (target) => void
+    this.onImage = onImage;
     this.onStatus = onStatus || (() => {});
     this.overlays = [];
-    this.selecting = null;
+    this.selecting = false;
     this.borderWin = null;
     this.recorderWin = null;
     this.countdownWin = null;
     this.pendingDisplaySource = null;
     this.wasVisible = false;
+    this.recState = null; // { startedAt, paused, elapsed, frames, target }
+    this.recordingPromise = null;
+    this.recordingResolve = null;
 
     // 録画ウィンドウの getDisplayMedia に、事前に選んだソースをそのまま渡す（ピッカー不要）
     session.defaultSession.setDisplayMediaRequestHandler((request, callback) => {
@@ -84,11 +119,30 @@ class CaptureController {
     }
   }
 
-  restoreMain(focus = true) {
+  restoreMain(opts = {}) {
     const win = this.getMainWindow();
     if (!win) return;
-    if (!win.isVisible() || win.isMinimized()) { win.show(); }
-    if (focus) win.focus();
+    if (opts.api) {
+      // API 経由: 元々表示されていた場合だけ戻す（フォーカスは奪わない）
+      if (this.wasVisible && !win.isVisible()) win.showInactive();
+      return;
+    }
+    if (!win.isVisible() || win.isMinimized()) win.show();
+    win.focus();
+  }
+
+  delayOf(opts) { return opts.delay != null ? Number(opts.delay) || 0 : (this.settings().captureDelay || 0); }
+
+  async deliver(dataUrl, meta, opts) {
+    if (opts.raw) return { dataUrl, meta };
+    const attachment = await this.onImage(dataUrl, meta);
+    return { attachment, meta };
+  }
+
+  fail(e, label, opts) {
+    this.restoreMain(opts);
+    if (!opts.api) this.onStatus({ type: 'error', message: `${label}に失敗しました: ${e.message}` });
+    throw e;
   }
 
   async countdown(sec) {
@@ -107,7 +161,7 @@ class CaptureController {
     await win.loadFile(path.join(OVERLAY_DIR, 'countdown.html'));
     win.showInactive();
     this.countdownWin = win;
-    for (let i = sec; i > 0; i--) {
+    for (let i = Math.round(sec); i > 0; i--) {
       if (win.isDestroyed()) break;
       win.webContents.send('countdown', i);
       await sleep(1000);
@@ -117,34 +171,37 @@ class CaptureController {
     await sleep(80);
   }
 
-  /** 範囲選択オーバーレイを開く。mode: image | video | live */
-  async selectRegion(mode = 'image') {
-    if (this.selecting) return null;
+  /**
+   * 範囲選択オーバーレイを開く。mode: image | video | live
+   * 戻り値: キャンセル時 null。image → { attachment, meta, region }、video → { recording: true, region }、live → region
+   */
+  async selectRegion(mode = 'image', opts = {}) {
+    if (this.selecting) throw new CaptureError('すでに範囲選択中です', 409);
+    if (mode === 'video' && this.recorderWin) throw new CaptureError('すでに録画中です', 409);
     this.selecting = true;
     try {
       await this.hideMain();
-      await this.countdown(mode === 'live' ? 0 : this.settings().captureDelay);
+      await this.countdown(mode === 'live' ? 0 : this.delayOf(opts));
       const shots = await grabScreens();
       if (!shots.length) throw new Error('スクリーンショットを取得できませんでした');
       const result = await this.openOverlays(shots, mode);
-      if (!result) { this.restoreMain(); return null; }
+      if (!result) { this.restoreMain(opts); return null; }
       const shot = shots.find(s => String(s.display.id) === String(result.displayId)) || shots[0];
       const region = { displayId: shot.display.id, rect: result.rect, displayBounds: shot.display.bounds };
       this.store.set({ lastRegion: region });
       if (mode === 'image') {
         const img = cropImage(shot.image, shot.display, result.rect);
-        this.restoreMain();
-        this.onImage(img.toDataURL(), { source: 'region', region });
-      } else if (mode === 'video') {
-        await this.startRecording({ kind: 'region', display: shot.display, rect: result.rect });
-      } else {
-        this.restoreMain();
+        this.restoreMain(opts);
+        return { ...(await this.deliver(img.toDataURL(), { source: 'region', region }, opts)), region };
       }
+      if (mode === 'video') {
+        await this.startRecording({ kind: 'region', display: shot.display, rect: result.rect }, opts);
+        return { recording: true, region };
+      }
+      this.restoreMain(opts);
       return region;
     } catch (e) {
-      this.restoreMain();
-      this.onStatus({ type: 'error', message: 'キャプチャに失敗しました: ' + e.message });
-      return null;
+      return this.fail(e, 'キャプチャ', opts);
     } finally {
       this.selecting = false;
     }
@@ -182,14 +239,13 @@ class CaptureController {
             width: b.width, height: b.height, displayId: shot.display.id,
           });
         });
-        win.once('ready-to-show', () => { win.show(); if (shots[0] === shot || shot.display.bounds.x <= screen.getCursorScreenPoint().x) win.focus(); });
+        win.once('ready-to-show', () => win.show());
         win.on('closed', () => { this.overlays = this.overlays.filter(w => w !== win); });
         this.overlays.push(win);
       }
       // カーソルのあるディスプレイにフォーカス
       setTimeout(() => {
-        const p = screen.getCursorScreenPoint();
-        const d = screen.getDisplayNearestPoint(p);
+        const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
         const w = this.overlays.find(o => !o.isDestroyed() && String(o.__displayId) === String(d.id));
         if (w) w.focus();
       }, 250);
@@ -204,48 +260,51 @@ class CaptureController {
     this.overlayResolve({ displayId, rect: payload.rect });
   }
 
-  /** フルスクリーン（カーソルのあるディスプレイ） */
-  async captureFull(mode = 'image') {
-    if (mode === 'live') {
-      const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-      const region = { displayId: d.id, rect: { x: 0, y: 0, width: d.bounds.width, height: d.bounds.height }, displayBounds: d.bounds };
-      this.store.set({ lastRegion: region });
-      return region;
-    }
-    try {
-      await this.hideMain();
-      await this.countdown(this.settings().captureDelay);
-      const d = screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
-      const rect = { x: 0, y: 0, width: d.bounds.width, height: d.bounds.height };
-      this.store.set({ lastRegion: { displayId: d.id, rect, displayBounds: d.bounds } });
-      if (mode === 'video') { await this.startRecording({ kind: 'region', display: d, rect }); return; }
-      const shots = await grabScreens();
-      const shot = shots.find(s => String(s.display.id) === String(d.id)) || shots[0];
-      this.restoreMain();
-      this.onImage(shot.image.toDataURL(), { source: 'fullscreen' });
-    } catch (e) {
-      this.restoreMain();
-      this.onStatus({ type: 'error', message: '全画面キャプチャに失敗しました: ' + e.message });
-    }
+  cancelSelection() { if (this.overlayResolve) { this.overlayResolve(null); return true; } return false; }
+
+  /** フルスクリーン（opts.displayId 指定時はそのディスプレイ、なければカーソルのあるディスプレイ） */
+  async captureFull(mode = 'image', opts = {}) {
+    const d = opts.displayId != null
+      ? resolveRegion({ displayId: opts.displayId }).display
+      : screen.getDisplayNearestPoint(screen.getCursorScreenPoint());
+    const rect = { x: 0, y: 0, width: d.bounds.width, height: d.bounds.height };
+    const region = { displayId: d.id, rect, displayBounds: d.bounds };
+    if (mode === 'live') { this.store.set({ lastRegion: region }); return region; }
+    return this.captureRect(region, mode, opts);
   }
 
   /** 前回と同じ範囲 */
-  async captureRepeat(mode = 'image') {
+  async captureRepeat(mode = 'image', opts = {}) {
     const last = this.settings().lastRegion;
-    if (!last) { return this.selectRegion(mode); }
-    const d = screen.getAllDisplays().find(x => String(x.id) === String(last.displayId));
-    if (!d) { return this.selectRegion(mode); }
+    const d = last && screen.getAllDisplays().find(x => String(x.id) === String(last.displayId));
+    if (!last || !d) {
+      if (opts.api) throw new CaptureError('前回の範囲がありません', 404);
+      return this.selectRegion(mode, opts);
+    }
     if (mode === 'live') return last;
+    return this.captureRect(last, mode, opts);
+  }
+
+  /** 指定矩形（対話なし）。region: { displayId?, rect:{x,y,width,height} } または { displayId?, x, y, width, height } */
+  async captureRect(region, mode = 'image', opts = {}) {
+    const { display, rect } = resolveRegion(region);
+    const reg = { displayId: display.id, rect, displayBounds: display.bounds };
+    if (mode === 'live') return reg;
+    if (mode === 'video' && this.recorderWin) throw new CaptureError('すでに録画中です', 409);
     try {
       await this.hideMain();
-      await this.countdown(this.settings().captureDelay);
-      if (mode === 'video') { await this.startRecording({ kind: 'region', display: d, rect: last.rect }); return; }
-      const dataUrl = await this.grabRegion(last);
-      this.restoreMain();
-      this.onImage(dataUrl, { source: 'repeat', region: last });
+      await this.countdown(this.delayOf(opts));
+      this.store.set({ lastRegion: reg });
+      if (mode === 'video') {
+        await this.startRecording({ kind: 'region', display, rect }, opts);
+        return { recording: true, region: reg };
+      }
+      const dataUrl = await this.grabRegion(reg);
+      this.restoreMain(opts);
+      const full = rect.x === 0 && rect.y === 0 && rect.width === display.bounds.width && rect.height === display.bounds.height;
+      return { ...(await this.deliver(dataUrl, { source: full ? 'fullscreen' : (opts.source || 'region'), region: reg }, opts)), region: reg };
     } catch (e) {
-      this.restoreMain();
-      this.onStatus({ type: 'error', message: 'キャプチャに失敗しました: ' + e.message });
+      return this.fail(e, 'キャプチャ', opts);
     }
   }
 
@@ -257,43 +316,53 @@ class CaptureController {
     return cropImage(shot.image, shot.display, region.rect).toDataURL();
   }
 
-  /** ウィンドウ一覧（サムネイル付き） */
-  async listWindows() {
-    const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: 320, height: 200 }, fetchWindowIcons: true });
+  listDisplays() {
+    const primary = screen.getPrimaryDisplay().id;
+    return screen.getAllDisplays().map(d => ({
+      id: d.id, primary: d.id === primary, bounds: d.bounds, workArea: d.workArea, scaleFactor: d.scaleFactor, label: d.label || '',
+    }));
+  }
+
+  /** ウィンドウ一覧（thumbs: サムネイルを含める） */
+  async listWindows(thumbs = true) {
+    const size = thumbs ? { width: 320, height: 200 } : { width: 0, height: 0 };
+    const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: size, fetchWindowIcons: thumbs });
     const mainWin = this.getMainWindow();
     const selfId = mainWin ? mainWin.getMediaSourceId() : '';
     return sources
       .filter(s => s.id !== selfId && s.name && !/^Capture Claude/.test(s.name))
-      .map(s => ({ id: s.id, name: s.name, thumb: s.thumbnail.isEmpty() ? null : s.thumbnail.toDataURL(), icon: s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : null }));
+      .map(s => ({
+        id: s.id, name: s.name,
+        thumb: thumbs && !s.thumbnail.isEmpty() ? s.thumbnail.toDataURL() : null,
+        icon: thumbs && s.appIcon && !s.appIcon.isEmpty() ? s.appIcon.toDataURL() : null,
+      }));
   }
 
-  async captureWindow(sourceId, mode = 'image') {
+  async captureWindow(sourceId, mode = 'image', opts = {}) {
+    if (mode === 'video' && this.recorderWin) throw new CaptureError('すでに録画中です', 409);
     try {
-      if (mode === 'video') {
-        await this.hideMain();
-        await this.countdown(this.settings().captureDelay);
-        await this.startRecording({ kind: 'window', sourceId });
-        return;
-      }
       await this.hideMain();
-      await this.countdown(this.settings().captureDelay);
+      await this.countdown(this.delayOf(opts));
+      if (mode === 'video') {
+        await this.startRecording({ kind: 'window', sourceId }, opts);
+        return { recording: true, windowId: sourceId };
+      }
       const displays = screen.getAllDisplays();
       let maxW = 0, maxH = 0;
       for (const d of displays) { maxW = Math.max(maxW, d.bounds.width * d.scaleFactor); maxH = Math.max(maxH, d.bounds.height * d.scaleFactor); }
       const sources = await desktopCapturer.getSources({ types: ['window'], thumbnailSize: { width: Math.round(maxW), height: Math.round(maxH) } });
       const src = sources.find(s => s.id === sourceId);
-      this.restoreMain();
-      if (!src || src.thumbnail.isEmpty()) throw new Error('ウィンドウが見つかりません（最小化されている可能性があります）');
-      this.onImage(src.thumbnail.toDataURL(), { source: 'window', name: src.name });
+      this.restoreMain(opts);
+      if (!src || src.thumbnail.isEmpty()) throw new CaptureError('ウィンドウが見つかりません（最小化されている可能性があります）', 404);
+      return await this.deliver(src.thumbnail.toDataURL(), { source: 'window', name: src.name }, opts);
     } catch (e) {
-      this.restoreMain();
-      this.onStatus({ type: 'error', message: 'ウィンドウキャプチャに失敗しました: ' + e.message });
+      return this.fail(e, 'ウィンドウキャプチャ', opts);
     }
   }
 
   // ---------------- 録画 ----------------
-  async startRecording(target) {
-    if (this.recorderWin) { this.onStatus({ type: 'error', message: 'すでに録画中です' }); return; }
+  async startRecording(target, opts = {}) {
+    if (this.recorderWin) throw new CaptureError('すでに録画中です', 409);
     let source, crop = null, anchor;
     if (target.kind === 'window') {
       source = await findWindowSource(target.sourceId);
@@ -303,11 +372,17 @@ class CaptureController {
       crop = { rect: target.rect, displayWidth: target.display.bounds.width, displayHeight: target.display.bounds.height };
       const b = target.display.bounds;
       const abs = { x: b.x + target.rect.x, y: b.y + target.rect.y, width: target.rect.width, height: target.rect.height };
-      this.showBorder(abs, b);
+      if (source) this.showBorder(abs, b);
       anchor = { ...abs, display: target.display };
     }
-    if (!source) { this.hideBorder(); this.onStatus({ type: 'error', message: '録画ソースが見つかりません' }); this.restoreMain(); return; }
+    if (!source) { this.restoreMain(opts); throw new CaptureError('録画ソースが見つかりません', 404); }
     this.pendingDisplaySource = source;
+    this.recordOpts = opts;
+    this.recState = {
+      startedAt: Date.now(), paused: false, elapsed: 0, frames: 0, ready: false,
+      target: target.kind === 'window' ? { kind: 'window', windowId: target.sourceId, name: source.name } : { kind: 'region', displayId: target.display.id, rect: target.rect },
+    };
+    this.recordingPromise = new Promise(r => { this.recordingResolve = r; });
     await this.openRecorder(anchor, { sourceId: source.id, crop, settings: this.settings() });
   }
 
@@ -356,7 +431,9 @@ class CaptureController {
     });
     win.setContentProtection(true);
     win.setAlwaysOnTop(true, 'screen-saver');
-    win.on('closed', () => { this.recorderWin = null; this.hideBorder(); this.pendingDisplaySource = null; });
+    win.on('closed', () => {
+      if (this.recorderWin === win) this.finishRecording({ cancelled: true, reason: '録画ウィンドウが閉じられました' });
+    });
     this.recorderWin = win;
     await win.loadFile(path.join(OVERLAY_DIR, 'recorder.html'));
     win.webContents.send('recorder:init', config);
@@ -364,22 +441,46 @@ class CaptureController {
     this.onStatus({ type: 'recording', active: true });
   }
 
-  stopRecording() {
-    if (this.recorderWin && !this.recorderWin.isDestroyed()) this.recorderWin.webContents.send('recorder:stop');
+  /** 録画バーへ命令を送る: stop | cancel | pause | resume | toggle */
+  recorderCommand(cmd) {
+    if (!this.recorderWin || this.recorderWin.isDestroyed()) return false;
+    this.recorderWin.webContents.send('recorder:command', cmd);
+    return true;
   }
 
-  recorderClosed() {
-    if (this.recorderWin && !this.recorderWin.isDestroyed()) this.recorderWin.destroy();
+  stopRecording() { return this.recorderCommand('stop'); }
+
+  updateRecState(s) {
+    if (!this.recState) return;
+    Object.assign(this.recState, s);
+    this.onStatus({ type: 'recording-state', state: this.recordingStatus() });
+  }
+
+  recordingStatus() {
+    if (!this.recState) return { recording: false };
+    return { recording: true, ...this.recState };
+  }
+
+  /** 録画終了（成功・破棄・エラー）を確定し、待機中の Promise を解決する */
+  finishRecording(result) {
+    const resolve = this.recordingResolve;
+    this.recordingResolve = null;
+    if (this.recorderWin && !this.recorderWin.isDestroyed()) {
+      const w = this.recorderWin;
+      this.recorderWin = null;
+      w.destroy();
+    }
     this.recorderWin = null;
     this.hideBorder();
     this.pendingDisplaySource = null;
+    this.recState = null;
     this.onStatus({ type: 'recording', active: false });
-    this.restoreMain();
+    this.restoreMain(this.recordOpts || {});
+    this.recordOpts = null;
+    if (resolve) resolve(result);
   }
 
   isRecording() { return !!this.recorderWin; }
-
-  cancelSelection() { if (this.overlayResolve) this.overlayResolve(null); }
 }
 
-module.exports = { CaptureController, cropImage, grabScreens };
+module.exports = { CaptureController, CaptureError, cropImage, grabScreens, resolveRegion };
