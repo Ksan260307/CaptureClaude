@@ -8,7 +8,8 @@ contextBridge.exposeInMainWorld('overlayApi', {
   onCountdown: (fn) => ipcRenderer.on('countdown', (_e, n) => fn(n)),
   recorder: {
     onInit: (fn) => ipcRenderer.on('recorder:init', (_e, p) => fn(p)),
-    onStop: (fn) => ipcRenderer.on('recorder:stop', () => fn()),
+    onCommand: (fn) => ipcRenderer.on('recorder:command', (_e, cmd) => fn(cmd)),
+    state: (st) => ipcRenderer.send('recorder:state', st),
     finished: (payload) => ipcRenderer.send('recorder:finished', payload),
     error: (msg) => ipcRenderer.send('recorder:error', String(msg)),
   },

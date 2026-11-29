@@ -1,30 +1,39 @@
 'use strict';
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { pathToFileURL } = require('url');
 const {
-  app, BrowserWindow, ipcMain, dialog, shell, globalShortcut, Tray, Menu, nativeTheme, nativeImage, clipboard, screen,
+  app, BrowserWindow, ipcMain, dialog, shell, globalShortcut, Tray, Menu, nativeTheme, nativeImage, screen,
 } = require('electron');
+const clip = require('./clip');
 const { Store } = require('./store');
 const { ClaudeManager, cleanEnv, findClaudeExecutable } = require('./claude');
 const { CaptureController } = require('./capture');
+const { RendererBridge } = require('./bridge');
+const { ApiServer } = require('./api');
+const buildRoutes = require('./routes');
 const { appIcon, trayIcon } = require('./icon');
 
 const APP_ROOT = path.join(__dirname, '..', '..');
 const isDev = process.argv.includes('--dev');
 const SELFTEST = process.env.CC_SELFTEST; // 開発用: 画面を描画して PNG に保存し終了
+const HEADLESS = !!(SELFTEST || process.env.CC_HEADLESS); // 開発用: 画面外で起動（トレイ・ショートカットなし）
 
 app.setName('Capture Claude');
+if (process.env.CC_USER_DATA) app.setPath('userData', path.resolve(process.env.CC_USER_DATA)); // 開発・テスト用
 if (process.platform === 'win32') app.setAppUserModelId('com.captureclaude.app');
 
-if (!SELFTEST && !app.requestSingleInstanceLock()) { app.quit(); }
+if (!HEADLESS && !app.requestSingleInstanceLock()) { app.quit(); }
 
-let store, claude, capture, mainWin = null, tray = null, quitting = false, normalBounds = null;
+let store, claude, capture, bridge, apiServer, mainWin = null, tray = null, quitting = false, normalBounds = null;
 
 function send(channel, payload) {
   if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send(channel, payload);
 }
+
+function broadcast(type, data) { if (apiServer) apiServer.broadcast(type, data); }
 
 function stamp() {
   const d = new Date(), p = (n) => String(n).padStart(2, '0');
@@ -45,6 +54,13 @@ function dataUrlToBuffer(dataUrl) {
 
 function fileUrl(p) { return pathToFileURL(p).href; }
 
+function appInfo() {
+  return {
+    name: 'Capture Claude', version: app.getVersion(), platform: process.platform, userData: app.getPath('userData'),
+    electron: process.versions.electron, claudeExe: findClaudeExecutable(APP_ROOT),
+  };
+}
+
 // ---------------------------------------------------------------- ウィンドウ
 function createMainWindow() {
   const s = store.get();
@@ -62,9 +78,10 @@ function createMainWindow() {
   });
   mainWin.setMenuBarVisibility(false);
   if (s.alwaysOnTop) mainWin.setAlwaysOnTop(true, 'floating');
+  mainWin.webContents.on('did-start-loading', () => bridge.reset());
   mainWin.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
   mainWin.once('ready-to-show', () => {
-    if (!SELFTEST) { mainWin.show(); return; }
+    if (!HEADLESS) { mainWin.show(); return; }
     mainWin.setPosition(-4000, -4000); mainWin.showInactive(); // 自己テスト: 画面外で描画
   });
   if (isDev) mainWin.webContents.openDevTools({ mode: 'detach' });
@@ -72,19 +89,26 @@ function createMainWindow() {
   mainWin.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' }; });
   mainWin.webContents.on('will-navigate', (e, url) => { if (!url.startsWith('file:')) { e.preventDefault(); openExternal(url); } });
 
-  const saveBounds = () => { if (mainWin && !mainWin.isDestroyed() && !mainWin.isMinimized() && !store.get('compact')) store.set({ windowBounds: mainWin.getBounds() }); };
+  const saveBounds = () => { if (!HEADLESS && mainWin && !mainWin.isDestroyed() && !mainWin.isMinimized() && !store.get('compact')) store.set({ windowBounds: mainWin.getBounds() }); };
   mainWin.on('resized', saveBounds);
   mainWin.on('moved', saveBounds);
   mainWin.on('close', (e) => {
     if (!quitting && store.get('minimizeToTray') && tray) { e.preventDefault(); mainWin.hide(); }
   });
-  mainWin.on('closed', () => { mainWin = null; if (!store.get('minimizeToTray')) app.quit(); });
+  mainWin.on('closed', () => { mainWin = null; bridge.reset(); if (!store.get('minimizeToTray')) app.quit(); });
+}
+
+function showMain() {
+  if (!mainWin) createMainWindow();
+  if (mainWin.isMinimized()) mainWin.restore();
+  mainWin.show();
+  mainWin.focus();
 }
 
 function toggleMain() {
   if (!mainWin) { createMainWindow(); return; }
   if (mainWin.isVisible() && mainWin.isFocused()) mainWin.hide();
-  else { mainWin.show(); mainWin.focus(); }
+  else showMain();
 }
 
 function setCompact(on) {
@@ -99,7 +123,28 @@ function setCompact(on) {
   }
 }
 
+/** API 用のウィンドウ操作 */
+function windowControl(b = {}) {
+  if (!mainWin) createMainWindow();
+  const actions = {
+    show: () => showMain(), focus: () => showMain(), hide: () => mainWin.hide(), toggle: () => toggleMain(),
+    minimize: () => mainWin.minimize(), restore: () => showMain(),
+  };
+  if (b.action) {
+    if (!actions[b.action]) { const e = new Error('action は ' + Object.keys(actions).join(' / ') + ' のいずれかです'); e.status = 400; throw e; }
+    actions[b.action]();
+  }
+  const patch = {};
+  if (typeof b.compact === 'boolean') patch.compact = b.compact;
+  if (typeof b.alwaysOnTop === 'boolean') patch.alwaysOnTop = b.alwaysOnTop;
+  if (Object.keys(patch).length) updateSettings(patch);
+  if (b.bounds && mainWin) mainWin.setBounds({ ...mainWin.getBounds(), ...b.bounds });
+  return { visible: mainWin.isVisible(), focused: mainWin.isFocused(), minimized: mainWin.isMinimized(), bounds: mainWin.getBounds(), compact: !!store.get('compact'), alwaysOnTop: !!store.get('alwaysOnTop') };
+}
+
 // ---------------------------------------------------------------- トレイ / ショートカット
+const quiet = (p) => Promise.resolve(p).catch(() => {}); // エラーは画面に通知済み
+
 function buildTray() {
   if (tray) return;
   tray = new Tray(trayIcon(false));
@@ -112,14 +157,17 @@ function updateTrayMenu() {
   if (!tray) return;
   const rec = capture && capture.isRecording();
   tray.setImage(trayIcon(rec));
+  const api = apiServer && apiServer.info();
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: 'Capture Claude を表示', click: () => { if (!mainWin) createMainWindow(); mainWin.show(); mainWin.focus(); } },
+    { label: 'Capture Claude を表示', click: showMain },
     { type: 'separator' },
-    { label: '範囲キャプチャ（画像）', click: () => capture.selectRegion('image') },
-    { label: '範囲録画（映像）', click: () => capture.selectRegion('video') },
-    { label: '全画面キャプチャ', click: () => capture.captureFull('image') },
-    { label: '前回の範囲で再キャプチャ', click: () => capture.captureRepeat('image') },
+    { label: '範囲キャプチャ（画像）', click: () => quiet(capture.selectRegion('image')) },
+    { label: '範囲録画（映像）', click: () => quiet(capture.selectRegion('video')) },
+    { label: '全画面キャプチャ', click: () => quiet(capture.captureFull('image')) },
+    { label: '前回の範囲で再キャプチャ', click: () => quiet(capture.captureRepeat('image')) },
     ...(rec ? [{ label: '録画を停止', click: () => capture.stopRecording() }] : []),
+    { type: 'separator' },
+    { label: api && api.running ? `API: ${api.url}` : 'API: 停止中', enabled: false },
     { type: 'separator' },
     { label: '終了', click: () => { quitting = true; app.quit(); } },
   ]));
@@ -127,12 +175,13 @@ function updateTrayMenu() {
 
 function registerShortcuts() {
   globalShortcut.unregisterAll();
+  if (HEADLESS) return [];
   const sc = store.get('shortcuts') || {};
   const map = {
-    region: () => capture.selectRegion('image'),
-    video: () => capture.selectRegion('video'),
-    full: () => capture.captureFull('image'),
-    repeat: () => capture.captureRepeat('image'),
+    region: () => quiet(capture.selectRegion('image')),
+    video: () => quiet(capture.selectRegion('video')),
+    full: () => quiet(capture.captureFull('image')),
+    repeat: () => quiet(capture.captureRepeat('image')),
     stopRecord: () => capture.stopRecording(),
     toggle: toggleMain,
   };
@@ -144,6 +193,7 @@ function registerShortcuts() {
   return failed;
 }
 
+// ---------------------------------------------------------------- 設定
 function applySettings(prev, next) {
   nativeTheme.themeSource = next.theme || 'system';
   if (mainWin) {
@@ -154,8 +204,43 @@ function applySettings(prev, next) {
     const failed = registerShortcuts();
     if (failed.length) send('app:status', { type: 'error', message: '登録できないショートカット: ' + failed.join(', ') });
   }
-  if (prev.minimizeToTray !== next.minimizeToTray && next.minimizeToTray) buildTray();
+  if (prev.minimizeToTray !== next.minimizeToTray && next.minimizeToTray && !HEADLESS) buildTray();
   if (prev.model !== next.model || prev.permissionMode !== next.permissionMode) claude.applyLive();
+  if (prev.apiEnabled !== next.apiEnabled || prev.apiPort !== next.apiPort || prev.apiToken !== next.apiToken) {
+    // 応答を返し終えてから再起動する（API 経由でポート変更した場合など）
+    setTimeout(() => apiServer.start().then(() => { send('api:changed', apiServer.info()); updateTrayMenu(); }), 300);
+  }
+}
+
+function updateSettings(patch) {
+  const prev = { ...store.get() };
+  const next = store.set(patch || {});
+  applySettings(prev, next);
+  send('settings:changed', next);
+  const { apiToken, ...safe } = next;
+  broadcast('settings', safe);
+  return next;
+}
+
+function resetSettings() {
+  const prev = { ...store.get() };
+  const next = store.reset();
+  applySettings(prev, next);
+  send('settings:changed', next);
+  return next;
+}
+
+function ensureApiToken() {
+  if (!store.get('apiToken')) store.set({ apiToken: crypto.randomBytes(24).toString('hex') });
+}
+
+/** スクリプトから API を見つけられるよう、接続情報を userData/api.json に書き出す */
+function writeApiFile(info) {
+  const file = path.join(app.getPath('userData'), 'api.json');
+  try {
+    if (info) fs.writeFileSync(file, JSON.stringify({ ...info, pid: process.pid }, null, 2));
+    else if (fs.existsSync(file)) fs.unlinkSync(file);
+  } catch { /* ignore */ }
 }
 
 function openExternal(url) {
@@ -176,31 +261,45 @@ function openLogin() {
   return exe;
 }
 
+/** 録画バーから届いた動画・フレームを保存して添付する */
+async function saveRecording(payload) {
+  const dir = captureDir();
+  const base = `rec-${stamp()}`;
+  let videoPath = null;
+  if (payload.video && payload.video.byteLength) {
+    videoPath = path.join(dir, base + '.webm');
+    fs.writeFileSync(videoPath, Buffer.from(payload.video));
+  }
+  const frameDir = path.join(dir, base);
+  fs.mkdirSync(frameDir, { recursive: true });
+  const frames = (payload.frames || []).map((f, i) => {
+    const { buf } = dataUrlToBuffer(f.dataUrl);
+    const p = path.join(frameDir, `frame-${String(i + 1).padStart(2, '0')}.jpg`);
+    fs.writeFileSync(p, buf);
+    return { dataUrl: f.dataUrl, t: f.t, path: p, url: fileUrl(p) };
+  });
+  return bridge.call('attachments.addVideo', {
+    videoPath, videoUrl: videoPath ? fileUrl(videoPath) : null, frames, duration: payload.duration,
+    width: payload.width, height: payload.height, totalSampled: payload.totalSampled,
+  }, 60000);
+}
+
 // ---------------------------------------------------------------- IPC
 function registerIpc() {
   ipcMain.handle('settings:get', () => store.get());
-  ipcMain.handle('settings:set', (_e, patch) => {
-    const prev = { ...store.get() };
-    const next = store.set(patch || {});
-    applySettings(prev, next);
-    send('settings:changed', next);
-    return next;
-  });
-  ipcMain.handle('settings:reset', () => {
-    const prev = { ...store.get() };
-    const next = store.reset();
-    applySettings(prev, next);
-    send('settings:changed', next);
-    return next;
-  });
-  ipcMain.handle('app:info', () => ({
-    version: app.getVersion(), platform: process.platform, userData: app.getPath('userData'),
-    electron: process.versions.electron, claudeExe: findClaudeExecutable(APP_ROOT),
-  }));
+  ipcMain.handle('settings:set', (_e, patch) => updateSettings(patch));
+  ipcMain.handle('settings:reset', () => resetSettings());
+  ipcMain.handle('app:info', () => appInfo());
   ipcMain.handle('app:openExternal', (_e, url) => openExternal(url));
   ipcMain.handle('app:openLogin', () => openLogin());
+  ipcMain.handle('apiServer:info', () => ({ ...apiServer.info(), token: store.get('apiToken'), file: path.join(app.getPath('userData'), 'api.json') }));
+  ipcMain.handle('apiServer:regenerate', async () => {
+    updateSettings({ apiToken: crypto.randomBytes(24).toString('hex') });
+    await new Promise(r => setTimeout(r, 600));
+    return { ...apiServer.info(), token: store.get('apiToken') };
+  });
   ipcMain.handle('window:setProtected', (_e, on) => { if (mainWin) mainWin.setContentProtection(!!on); });
-  ipcMain.handle('window:focus', () => { if (mainWin) { mainWin.show(); mainWin.focus(); } });
+  ipcMain.handle('window:focus', () => showMain());
   ipcMain.handle('window:flash', () => { if (mainWin && !mainWin.isFocused()) mainWin.flashFrame(true); });
 
   ipcMain.handle('dialog:pickFolder', async (_e, current) => {
@@ -227,12 +326,13 @@ function registerIpc() {
   ipcMain.handle('claude:permission', (_e, id, decision) => claude.respondPermission(id, decision));
   ipcMain.handle('claude:state', () => ({ busy: claude.busy, sessionId: claude.sessionId, running: !!claude.q }));
 
-  // ---- キャプチャ
-  ipcMain.handle('capture:region', (_e, mode) => capture.selectRegion(mode || 'image'));
-  ipcMain.handle('capture:full', (_e, mode) => capture.captureFull(mode || 'image'));
-  ipcMain.handle('capture:repeat', (_e, mode) => capture.captureRepeat(mode || 'image'));
+  // ---- キャプチャ（エラーは capture 側で画面に通知済みなので null を返す）
+  const safe = (p) => p.catch(() => null);
+  ipcMain.handle('capture:region', (_e, mode) => safe(capture.selectRegion(mode || 'image')));
+  ipcMain.handle('capture:full', (_e, mode) => safe(capture.captureFull(mode || 'image')));
+  ipcMain.handle('capture:repeat', (_e, mode) => safe(capture.captureRepeat(mode || 'image')));
   ipcMain.handle('capture:listWindows', () => capture.listWindows());
-  ipcMain.handle('capture:window', (_e, id, mode) => capture.captureWindow(id, mode || 'image'));
+  ipcMain.handle('capture:window', (_e, id, mode) => safe(capture.captureWindow(id, mode || 'image')));
   ipcMain.handle('capture:stopRecord', () => capture.stopRecording());
   ipcMain.handle('capture:grabRegion', (_e, region) => capture.grabRegion(region));
   ipcMain.handle('capture:liveBorder', (_e, region) => {
@@ -255,8 +355,8 @@ function registerIpc() {
   ipcMain.handle('files:showItem', (_e, p) => shell.showItemInFolder(p));
   ipcMain.handle('files:openPath', (_e, p) => shell.openPath(p));
   ipcMain.handle('files:captureDir', () => captureDir());
-  ipcMain.handle('clipboard:writeImage', (_e, dataUrl) => { clipboard.writeImage(nativeImage.createFromDataURL(dataUrl)); return true; });
-  ipcMain.handle('clipboard:writeText', (_e, text) => { clipboard.writeText(String(text)); return true; });
+  ipcMain.handle('clipboard:writeImage', async (_e, dataUrl) => { await clip.writeImage(nativeImage.createFromDataURL(dataUrl)); return true; });
+  ipcMain.handle('clipboard:writeText', async (_e, text) => { await clip.writeText(text); return true; });
   ipcMain.handle('export:save', async (_e, text, defaultName) => {
     const r = await dialog.showSaveDialog(mainWin, { title: '会話をエクスポート', defaultPath: path.join(app.getPath('documents'), defaultName || 'conversation.md'), filters: [{ name: 'Markdown', extensions: ['md'] }, { name: 'Text', extensions: ['txt'] }] });
     if (r.canceled || !r.filePath) return null;
@@ -272,40 +372,22 @@ function registerIpc() {
 
   // ---- オーバーレイ / 録画ウィンドウ
   ipcMain.on('overlay:done', (e, payload) => capture.overlayDone(e.sender, payload));
-  ipcMain.on('recorder:finished', (_e, payload) => {
+  ipcMain.on('recorder:state', (_e, st) => capture.updateRecState(st));
+  ipcMain.on('recorder:finished', async (_e, payload) => {
+    if (!payload || payload.cancelled) { capture.finishRecording({ cancelled: true }); updateTrayMenu(); return; }
     try {
-      if (payload && !payload.cancelled) {
-        const dir = captureDir();
-        const base = `rec-${stamp()}`;
-        let videoPath = null;
-        if (payload.video && payload.video.byteLength) {
-          videoPath = path.join(dir, base + '.webm');
-          fs.writeFileSync(videoPath, Buffer.from(payload.video));
-        }
-        const frameDir = path.join(dir, base);
-        fs.mkdirSync(frameDir, { recursive: true });
-        const frames = (payload.frames || []).map((f, i) => {
-          const { buf } = dataUrlToBuffer(f.dataUrl);
-          const p = path.join(frameDir, `frame-${String(i + 1).padStart(2, '0')}.jpg`);
-          fs.writeFileSync(p, buf);
-          return { dataUrl: f.dataUrl, t: f.t, path: p, url: fileUrl(p) };
-        });
-        send('capture:video', {
-          videoPath, videoUrl: videoPath ? fileUrl(videoPath) : null, frames, duration: payload.duration,
-          width: payload.width, height: payload.height, totalSampled: payload.totalSampled,
-        });
-      }
+      const attachment = await saveRecording(payload);
+      capture.finishRecording({ attachment });
     } catch (err) {
       send('app:status', { type: 'error', message: '録画の保存に失敗しました: ' + err.message });
-    } finally {
-      capture.recorderClosed();
-      updateTrayMenu();
+      capture.finishRecording({ error: err.message });
     }
+    updateTrayMenu();
   });
   ipcMain.on('recorder:error', (_e, message) => {
     if (SELFTEST) console.log('recorder error:', message);
     send('app:status', { type: 'error', message: '録画エラー: ' + message });
-    capture.recorderClosed();
+    capture.finishRecording({ error: message });
     updateTrayMenu();
   });
 }
@@ -313,60 +395,56 @@ function registerIpc() {
 // ---------------------------------------------------------------- 起動
 app.whenReady().then(async () => {
   store = new Store();
+  ensureApiToken();
   if (!isDev) Menu.setApplicationMenu(null);
   nativeTheme.themeSource = store.get('theme') || 'system';
-  claude = new ClaudeManager({ emit: (ev) => send('claude:event', ev), getSettings: () => store.get() });
+  bridge = new RendererBridge(() => mainWin);
+  claude = new ClaudeManager({
+    emit: (ev) => { send('claude:event', ev); broadcast('claude', ev); },
+    getSettings: () => store.get(),
+  });
   capture = new CaptureController({
     getMainWindow: () => mainWin,
     store,
-    onImage: (dataUrl, meta) => send('capture:image', { dataUrl, meta }),
-    onStatus: (st) => { send('app:status', st); if (st.type === 'recording') updateTrayMenu(); },
+    onImage: (dataUrl, meta) => bridge.call('attachments.add', { image: dataUrl, meta, fromCapture: true }, 60000),
+    onStatus: (st) => {
+      if (st.type !== 'recording-state') send('app:status', st);
+      broadcast(st.type === 'error' ? 'status' : 'recording', st);
+      if (st.type === 'recording') updateTrayMenu();
+    },
+  });
+  bridge.onEvent((type, data) => broadcast(type, data));
+  apiServer = new ApiServer({
+    getConfig: () => store.get(),
+    routes: buildRoutes({
+      store, claude, capture, bridge,
+      info: appInfo,
+      endpoints: () => apiServer.endpoints(),
+      updateSettings, resetSettings, windowControl, openLogin, captureDir,
+      openFolder: (dir) => shell.openPath(dir),
+      quit: () => { quitting = true; app.quit(); },
+    }),
+    onStateChange: writeApiFile,
   });
   registerIpc();
   createMainWindow();
-  if (!SELFTEST) {
+  await apiServer.start();
+  if (!HEADLESS) {
     buildTray();
     const failed = registerShortcuts();
     if (failed.length) setTimeout(() => send('app:status', { type: 'error', message: '登録できないショートカット: ' + failed.join(', ') }), 2000);
   }
+  const api = apiServer.info();
+  if (api.enabled && api.error) setTimeout(() => send('app:status', { type: 'error', message: 'API を起動できません: ' + api.error }), 2000);
+  if (HEADLESS) console.log('API', JSON.stringify(api));
 
   if (SELFTEST) {
-    // 例: CC_SELFTEST=out.png CC_SELFTEST_JS="openSettings()" で UI を描画して保存
+    // 例: CC_SELFTEST=out.png CC_SELFTEST_JS_FILE=script.js で UI を描画して保存
     mainWin.webContents.once('did-finish-load', async () => {
       await new Promise(r => setTimeout(r, 800));
-      app.on('web-contents-created', (_e, wc) => wc.on('console-message', (...a) => {
-        const d = a[0] && typeof a[0] === 'object' && 'message' in a[0] ? a[0] : { message: a[2] };
-        console.log('[child] ' + d.message);
-      }));
-      if (process.env.CC_SELFTEST_OVERLAY) {
-        // 範囲選択オーバーレイの検証: ドラッグを模擬して選択→添付まで
-        const p = capture.selectRegion('image');
-        await new Promise(r => setTimeout(r, 1800));
-        const ov = capture.overlays.find(w => !w.isDestroyed() && String(w.__displayId) === String(screen.getPrimaryDisplay().id)) || capture.overlays[0];
-        if (ov) {
-          const wc = ov.webContents;
-          wc.sendInputEvent({ type: 'mouseDown', x: 200, y: 160, button: 'left', clickCount: 1 });
-          for (let i = 1; i <= 10; i++) wc.sendInputEvent({ type: 'mouseMove', x: 200 + i * 50, y: 160 + i * 28, button: 'left' });
-          await new Promise(r => setTimeout(r, 300));
-          fs.writeFileSync(process.env.CC_SELFTEST_OVERLAY, (await wc.capturePage()).toPNG());
-          wc.sendInputEvent({ type: 'mouseUp', x: 700, y: 440, button: 'left', clickCount: 1 });
-        } else console.log('no overlay window');
-        console.log('overlay result', JSON.stringify(await p));
-        await new Promise(r => setTimeout(r, 1000));
-      }
-      if (process.env.CC_SELFTEST_RECORD) {
-        // 録画パイプラインの検証: 主ディスプレイの一部を数秒録画して添付まで行う
-        const d = screen.getPrimaryDisplay();
-        const sentVideo = new Promise(r => ipcMain.once('recorder:finished', () => setTimeout(r, 1200)));
-        await capture.startRecording({ kind: 'region', display: d, rect: { x: 80, y: 80, width: 640, height: 360 } });
-        await new Promise(r => setTimeout(r, Number(process.env.CC_SELFTEST_RECORD) || 3000));
-        capture.stopRecording();
-        await Promise.race([sentVideo, new Promise(r => setTimeout(r, 15000))]);
-        console.log('record test done');
-      }
       const js = process.env.CC_SELFTEST_JS_FILE ? fs.readFileSync(process.env.CC_SELFTEST_JS_FILE, 'utf8') : process.env.CC_SELFTEST_JS;
       if (js) {
-        try { const r = await mainWin.webContents.executeJavaScript(js); console.log('selftest js ok', js.length, JSON.stringify(r)); } catch (e) { console.error('selftest js error', e); }
+        try { const r = await mainWin.webContents.executeJavaScript(js); console.log('selftest js ok', JSON.stringify(r)); } catch (e) { console.error('selftest js error', e); }
         await new Promise(r => setTimeout(r, 600));
       }
       const img = await mainWin.webContents.capturePage();
@@ -375,15 +453,25 @@ app.whenReady().then(async () => {
       quitting = true;
       app.exit(0);
     });
-    mainWin.webContents.on('console-message', (...args) => {
-      const d = args[0] && typeof args[0] === 'object' && 'message' in args[0] ? args[0] : { level: args[1], message: args[2], lineNumber: args[3], sourceId: args[4] };
-      console.log(`[renderer:${d.level}] ${d.message} (${d.sourceId || ''}:${d.lineNumber || ''})`);
+  }
+  if (HEADLESS) {
+    app.on('web-contents-created', (_e, wc) => wc.on('console-message', (...a) => {
+      const d = a[0] && typeof a[0] === 'object' && 'message' in a[0] ? a[0] : { level: a[1], message: a[2] };
+      console.log(`[renderer:${d.level}] ${d.message}`);
+    }));
+    mainWin.webContents.on('console-message', (...a) => {
+      const d = a[0] && typeof a[0] === 'object' && 'message' in a[0] ? a[0] : { level: a[1], message: a[2] };
+      console.log(`[renderer:${d.level}] ${d.message}`);
     });
   }
 });
 
-app.on('second-instance', () => { if (mainWin) { mainWin.show(); mainWin.focus(); } });
-app.on('before-quit', () => { quitting = true; try { claude && claude.stop(); } catch { /* ignore */ } });
+app.on('second-instance', () => showMain());
+app.on('before-quit', () => {
+  quitting = true;
+  try { claude && claude.stop(); } catch { /* ignore */ }
+  if (apiServer) { apiServer.stop(); writeApiFile(null); }
+});
 app.on('will-quit', () => globalShortcut.unregisterAll());
 app.on('window-all-closed', () => {
   if (!store || !store.get('minimizeToTray')) app.quit();

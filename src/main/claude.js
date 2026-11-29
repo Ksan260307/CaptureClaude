@@ -208,20 +208,28 @@ class ClaudeManager {
         else resolve({ behavior: 'deny', message: 'ユーザーがこの操作を拒否しました。' });
         this.emit({ type: 'permission-resolved', id, decision });
       };
-      this.pendingPerms.set(id, done);
-      if (opts && opts.signal) opts.signal.addEventListener('abort', () => done('deny'), { once: true });
-      this.emit({
-        type: 'permission', id, toolName, input,
+      const info = {
+        id, toolName, input,
         title: opts && opts.title, description: opts && opts.description, reason: opts && opts.decisionReason,
-        canAlways: !!(opts && opts.suggestions && opts.suggestions.length),
-      });
+        canAlways: !!(opts && opts.suggestions && opts.suggestions.length), requestedAt: Date.now(),
+      };
+      this.pendingPerms.set(id, { done, info });
+      if (opts && opts.signal) opts.signal.addEventListener('abort', () => done('deny'), { once: true });
+      this.emit({ type: 'permission', ...info });
     });
   }
 
+  /** 応答待ちの許可リクエスト一覧 */
+  listPermissions() { return [...this.pendingPerms.values()].map(p => p.info); }
+
   respondPermission(id, decision) {
-    const f = this.pendingPerms.get(id);
-    if (f) f(decision);
+    const p = this.pendingPerms.get(id);
+    if (!p) return false;
+    p.done(decision);
+    return true;
   }
+
+  denyAllPermissions() { for (const p of [...this.pendingPerms.values()]) p.done('deny'); }
 
   async send(content) {
     await this.ensureStarted();
@@ -231,7 +239,7 @@ class ClaudeManager {
   }
 
   async interrupt() {
-    for (const f of [...this.pendingPerms.values()]) f('deny');
+    this.denyAllPermissions();
     if (this.q) { try { await this.q.interrupt(); } catch (e) { this.emit({ type: 'error', message: '中断に失敗: ' + e.message }); } }
   }
 
@@ -246,7 +254,7 @@ class ClaudeManager {
   }
 
   stop() {
-    for (const f of [...this.pendingPerms.values()]) f('deny');
+    this.denyAllPermissions();
     const q = this.q;
     this.q = null;
     if (this.input) this.input.close();

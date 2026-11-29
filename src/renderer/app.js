@@ -33,6 +33,7 @@ async function init() {
   setMode(state.mode);
   autosize();
   $('#input').focus();
+  api.bridge.ready(); // ローカル API からの呼び出しを受け付け開始
 }
 
 function applySettings() {
@@ -154,11 +155,8 @@ function hasFiles(e) { return e.dataTransfer && Array.from(e.dataTransfer.types 
 
 function bindEvents() {
   api.claude.onEvent(onClaudeEvent);
-  api.capture.onImage(({ dataUrl, meta }) => {
-    const labels = { region: '範囲キャプチャ', fullscreen: '全画面', window: meta && meta.name ? meta.name : 'ウィンドウ', repeat: '前回範囲' };
-    addImageAttachment(dataUrl, { source: meta && meta.source, label: labels[meta && meta.source] || 'キャプチャ', fromCapture: true });
-  });
-  api.capture.onVideo((v) => addVideoAttachment(v));
+  // キャプチャ結果・録画結果・ローカル API からの呼び出しは bridge 経由で届く（api-bridge.js）
+  api.bridge.onCall(handleBridgeCall);
   api.app.onStatus((st) => {
     if (st.type === 'error') { toast(st.message, 'error', 5000); }
     else if (st.type === 'recording') {
@@ -194,12 +192,13 @@ function toggleCwdMenu() {
 }
 
 async function changeCwd(p) {
-  if (p === state.settings.cwd) return;
-  if (state.busy) { toast('応答中はフォルダを変更できません', 'error'); return; }
+  if (p === state.settings.cwd) return true;
+  if (state.busy) { toast('応答中はフォルダを変更できません', 'error'); return false; }
   const recent = [p, ...(state.settings.recentCwds || []).filter(x => x !== p)].slice(0, 8);
   await updateSettings({ cwd: p, recentCwds: recent });
   if (state.conv.items.length) { newConversation(false); toast('作業フォルダを変更し、新しい会話を開始しました'); }
   else await api.claude.reset();
+  return true;
 }
 
 // ====================================================================== モード / キャプチャ
@@ -214,6 +213,7 @@ function setMode(mode) {
   $('#capWindow').title = `ウィンドウを選んで${verb}`;
   $('#capRepeat').title = `前回の範囲で${verb}`;
   $('#capWindow').disabled = mode === 'live';
+  api.bridge.emit('mode', { mode });
 }
 
 async function doCapture(kind) {
@@ -253,40 +253,69 @@ async function openWindowPicker(mode) {
 }
 
 // ====================================================================== 添付
-async function addImageAttachment(dataUrl, { source = 'capture', label = '画像', fromCapture = false, origPath = null } = {}) {
+/** 画像を設定に従って縮小・保存し、添付オブジェクトを作る（一覧には追加しない） */
+async function makeImageAttachment(dataUrl, { source = 'capture', label = '画像', origPath = null } = {}) {
+  const s = state.settings;
+  const norm = await normalizeImage(dataUrl, { maxSize: s.imageMaxSize, format: s.imageFormat, quality: s.jpegQuality });
+  const saved = await api.files.saveImage(norm.dataUrl, source === 'paste' ? 'paste' : source === 'api' ? 'api' : 'capture');
+  return { id: uid('a'), kind: 'image', dataUrl: norm.dataUrl, path: saved.path, url: saved.url, w: norm.w, h: norm.h, label, origPath };
+}
+
+async function addImageAttachment(dataUrl, { source = 'capture', label = '画像', fromCapture = false, origPath = null, quiet = false } = {}) {
   try {
-    const s = state.settings;
-    const norm = await normalizeImage(dataUrl, { maxSize: s.imageMaxSize, format: s.imageFormat, quality: s.jpegQuality });
-    const saved = await api.files.saveImage(norm.dataUrl, source === 'paste' ? 'paste' : 'capture');
-    const att = { id: uid('a'), kind: 'image', dataUrl: norm.dataUrl, path: saved.path, url: saved.url, w: norm.w, h: norm.h, label, origPath };
+    const att = await makeImageAttachment(dataUrl, { source, label, origPath });
     state.attachments.push(att);
     renderAttachments();
-    if (fromCapture) toast(`${label}を添付しました（${norm.w}×${norm.h}）`, 'ok', 1800);
-    if (fromCapture && s.openEditorAfterCapture) editAttachment(att);
-    $('#input').focus();
-  } catch (e) { toast('画像を追加できません: ' + e.message, 'error'); }
+    if (fromCapture) toast(`${label}を添付しました（${att.w}×${att.h}）`, 'ok', 1800);
+    if (fromCapture && state.settings.openEditorAfterCapture) editAttachment(att);
+    if (!quiet) $('#input').focus();
+    return att;
+  } catch (e) {
+    toast('画像を追加できません: ' + e.message, 'error');
+    if (quiet) throw e;
+    return null;
+  }
 }
 
 function addVideoAttachment(v) {
-  if (!v.frames || !v.frames.length) { toast('フレームを抽出できませんでした', 'error'); return; }
+  if (!v.frames || !v.frames.length) { toast('フレームを抽出できませんでした', 'error'); throw apiError(422, 'フレームを抽出できませんでした'); }
   const att = { id: uid('v'), kind: 'video', videoPath: v.videoPath, videoUrl: v.videoUrl, duration: v.duration, width: v.width, height: v.height, frames: v.frames.map(f => ({ ...f, on: true })), totalSampled: v.totalSampled };
   state.attachments.push(att);
   renderAttachments();
   toast(`録画（${v.duration}秒）から ${v.frames.length} フレームを添付しました`, 'ok');
   $('#input').focus();
+  return att;
 }
 
-async function addFilePath(p) {
+async function addFilePath(p, opts = {}) {
   const ext = (p.split('.').pop() || '').toLowerCase();
   if (['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'].includes(ext)) {
     const dataUrl = await api.fs.readImageFile(p);
-    if (dataUrl) { await addImageAttachment(dataUrl, { source: 'file', label: p.split(/[\\/]/).pop(), origPath: p }); return; }
+    if (dataUrl) return addImageAttachment(dataUrl, { source: 'file', label: p.split(/[\\/]/).pop(), origPath: p, quiet: opts.quiet });
   }
-  state.attachments.push({ id: uid('f'), kind: 'file', path: p, name: p.split(/[\\/]/).pop() });
+  const att = { id: uid('f'), kind: 'file', path: p, name: p.split(/[\\/]/).pop() };
+  state.attachments.push(att);
   renderAttachments();
+  return att;
 }
 
+/** API・イベント用の添付情報（画像データ本体は含めない） */
+function summarizeAttachment(a) {
+  if (!a) return null;
+  if (a.kind === 'image') return { id: a.id, kind: 'image', label: a.label, width: a.w, height: a.h, path: a.path };
+  if (a.kind === 'video') {
+    return {
+      id: a.id, kind: 'video', duration: a.duration, width: a.width, height: a.height, videoPath: a.videoPath,
+      frames: a.frames.map((f, i) => ({ index: i + 1, t: f.t, on: f.on !== false, path: f.path })),
+    };
+  }
+  return { id: a.id, kind: 'file', name: a.name, path: a.path };
+}
+
+let attEmitTimer = 0;
 function renderAttachments() {
+  clearTimeout(attEmitTimer);
+  attEmitTimer = setTimeout(() => api.bridge.emit('attachments', { attachments: state.attachments.map(summarizeAttachment) }), 50);
   const box = $('#attachments');
   box.innerHTML = '';
   for (const a of state.attachments) {
@@ -422,7 +451,7 @@ function onGlobalKey(e) {
 
 // ====================================================================== 会話
 function newConversation(resetClaude = true) {
-  if (resetClaude && state.busy) { toast('応答中です。停止してから新しい会話を始めてください', 'error'); return; }
+  if (resetClaude && state.busy) { toast('応答中です。停止してから新しい会話を始めてください', 'error'); return false; }
   state.conv = { id: uid('c'), title: '新しい会話', createdAt: Date.now(), updatedAt: Date.now(), cwd: state.settings.cwd, sessionId: null, items: [] };
   state.cur = null;
   state.totalCost = 0;
@@ -432,6 +461,8 @@ function newConversation(resetClaude = true) {
   api.claude.reset();
   setStatus(null);
   $('#input').focus();
+  api.bridge.emit('conversation', { id: state.conv.id, title: state.conv.title, new: true });
+  return true;
 }
 
 function sendFromInput() {
@@ -488,7 +519,8 @@ function serializeAttachments(atts) {
   });
 }
 
-async function sendMessage(text, atts, { clearInput = false, clearAttachments = false, auto = false } = {}) {
+/** 送信する。成功時は応答を受け取るアシスタント項目を返す（onStart は送信直前に呼ばれる） */
+async function sendMessage(text, atts, { clearInput = false, clearAttachments = false, auto = false, onStart = null } = {}) {
   if (state.busy) { toast('応答中です。完了を待つか Esc で停止してください', 'error'); return false; }
   text = (text || '').trim() || defaultPrompt(atts);
   if (!text) return false;
@@ -507,14 +539,17 @@ async function sendMessage(text, atts, { clearInput = false, clearAttachments = 
   setBusy(true);
   state.interrupted = false;
   startAssistant();
+  const assistant = state.cur.item;
+  if (onStart) onStart(assistant);
   try {
     await api.claude.send(content);
   } catch (e) {
     finishAssistant();
     addItem({ role: 'error', text: '送信に失敗しました: ' + e.message });
     setBusy(false);
+    settleWaiters({ error: '送信に失敗しました: ' + e.message });
   }
-  return true;
+  return assistant;
 }
 
 function addItem(item) {
@@ -523,6 +558,7 @@ function addItem(item) {
   const el = renderItem(item);
   $('#messages').append(el);
   scrollToBottom(true);
+  api.bridge.emit('message', serializeItem(item));
   return el;
 }
 
@@ -677,6 +713,7 @@ function startAssistant() {
   $('#messages').append(el);
   $('#empty').classList.add('hidden');
   state.cur = { item, el, content, open: null, typing, raf: 0 };
+  state.lastAssistant = item;
   scrollToBottom(true);
 }
 
@@ -819,13 +856,20 @@ function onClaudeEvent(ev) {
     case 'result': {
       finishAssistant();
       state.conv.sessionId = ev.sessionId || state.conv.sessionId;
+      const authError = !!state.authError;
+      let errorText = null;
       if (state.authError) {
+        errorText = 'Claude Code の認証に失敗しました（未ログイン）。POST /api/login またはアプリの「ターミナルでログイン」でログインしてください。';
         addItem({ role: 'error', text: 'Claude Code の認証に失敗しました。', auth: true });
         state.authError = false;
       } else if (ev.isError) {
-        const msg = state.interrupted ? '⏹ 中断しました' : (ev.errors && ev.errors.length ? ev.errors.join('\n') : `エラーで終了しました（${ev.subtype}）`);
-        addItem({ role: 'error', text: msg });
+        errorText = state.interrupted ? '⏹ 中断しました' : (ev.errors && ev.errors.length ? ev.errors.join('\n') : `エラーで終了しました（${ev.subtype}）`);
+        addItem({ role: 'error', text: errorText });
       }
+      settleWaiters({
+        isError: !!(ev.isError || authError), authError, interrupted: !!(ev.isError && state.interrupted), error: errorText, subtype: ev.subtype,
+        cost: ev.cost, usage: ev.usage, durationMs: ev.durationMs, numTurns: ev.numTurns, sessionId: state.conv.sessionId,
+      });
       if (!ev.isError || ev.cost) {
         state.totalCost += ev.cost || 0;
         addItem({ role: 'meta', cost: ev.cost, usage: ev.usage, durationMs: ev.durationMs, numTurns: ev.numTurns });
@@ -840,16 +884,18 @@ function onClaudeEvent(ev) {
       finishAssistant();
       addItem({ role: 'error', text: ev.message });
       setBusy(false);
+      settleWaiters({ isError: true, error: ev.message });
       break;
     case 'idle':
     case 'closed':
-      if (state.busy) { finishAssistant(); setBusy(false); }
+      if (state.busy) { finishAssistant(); setBusy(false); settleWaiters({ isError: true, error: 'セッションが終了しました' }); }
       break;
     default: break;
   }
 }
 
 function setBusy(b) {
+  if (state.busy !== b) api.bridge.emit('busy', { busy: b });
   state.busy = b;
   $('#sendBtn').classList.toggle('hidden', b);
   $('#stopBtn').classList.toggle('hidden', !b);
@@ -895,12 +941,21 @@ function saveConversation() {
     const conv = state.conv;
     if (!conv.items.some(i => i.role === 'user')) return;
     conv.updatedAt = Date.now();
-    const clean = {
-      ...conv,
-      items: conv.items.map(i => i.role === 'assistant' ? { ...i, blocks: i.blocks.map(({ el, ...rest }) => (rest.type === 'perm' && !rest.decision ? { ...rest, decision: 'deny' } : rest)) } : i),
-    };
-    api.history.save(clean);
+    api.history.save(serializeConv(conv, true));
   }, 300);
+}
+
+/** 会話項目から DOM 参照を除いて保存・API 用にする */
+function serializeItem(i, forSave = false) {
+  if (i.role !== 'assistant') return { ...i };
+  return {
+    ...i,
+    blocks: i.blocks.map(({ el, ...rest }) => (forSave && rest.type === 'perm' && !rest.decision ? { ...rest, decision: 'deny' } : rest)),
+  };
+}
+
+function serializeConv(conv, forSave = false) {
+  return { ...conv, items: conv.items.map(i => serializeItem(i, forSave)) };
 }
 
 async function toggleHistory(force) {
@@ -933,9 +988,9 @@ function renderHistoryList() {
 }
 
 async function loadConversation(id) {
-  if (state.busy) { toast('応答中は切り替えられません', 'error'); return; }
+  if (state.busy) { toast('応答中は切り替えられません', 'error'); throw apiError(409, '応答中は会話を切り替えられません'); }
   const conv = await api.history.load(id);
-  if (!conv) { toast('履歴を読み込めません', 'error'); return; }
+  if (!conv) { toast('履歴を読み込めません', 'error'); throw apiError(404, '履歴が見つかりません'); }
   toggleHistory(false);
   if (state.live.active) stopLive();
   if (conv.cwd && conv.cwd !== state.settings.cwd) {
@@ -953,6 +1008,8 @@ async function loadConversation(id) {
   await api.claude.resume(conv.sessionId || null);
   scrollToBottom(true);
   toast(conv.sessionId ? '会話を再開しました（続けて質問できます）' : '会話を読み込みました');
+  api.bridge.emit('conversation', { id: conv.id, title: conv.title, loaded: true });
+  return { id: conv.id, title: conv.title, sessionId: conv.sessionId || null, items: conv.items.length };
 }
 
 // ====================================================================== ライトボックス
@@ -975,18 +1032,27 @@ async function openLightbox(a) {
 }
 
 // ====================================================================== ライブ監視
-async function startLive(region) {
+/** ライブ監視を開始。overrides: { interval, prompt }（API から一時的に上書き） */
+async function startLive(region, overrides = {}) {
   const L = state.live;
-  Object.assign(L, { active: true, region, prevSig: null, inflight: false, sent: 0 });
+  if (L.active) stopLive(true);
+  const sec = Math.max(2, Number(overrides.interval) || Number(state.settings.liveInterval) || 5);
+  Object.assign(L, { active: true, region, prevSig: null, inflight: false, sent: 0, checks: 0, interval: sec, prompt: overrides.prompt || null, startedAt: Date.now() });
   $('#liveBox').classList.remove('hidden');
   await api.win.setProtected(true);
   await api.capture.liveBorder(region);
-  const sec = Math.max(2, Number(state.settings.liveInterval) || 5);
   $('#liveInfo').textContent = `${sec}秒ごと`;
   setStatus('ライブ監視中');
   liveTick();
   L.timer = setInterval(liveTick, sec * 1000);
   toast(`ライブ監視を開始しました（${sec}秒ごとに変化があれば送信）`, 'ok');
+  api.bridge.emit('live', liveState());
+  return liveState();
+}
+
+function liveState() {
+  const L = state.live;
+  return { active: L.active, region: L.region, interval: L.interval || null, prompt: L.active ? (L.prompt || state.settings.livePrompt) : null, sent: L.sent || 0, checks: L.checks || 0, startedAt: L.startedAt || null };
 }
 
 async function liveTick() {
@@ -995,26 +1061,28 @@ async function liveTick() {
   L.inflight = true;
   try {
     const raw = await api.capture.grabRegion(L.region);
+    L.checks = (L.checks || 0) + 1;
     const sig = await imageSignature(raw);
     const d = signatureDiff(sig, L.prevSig);
     const th = Math.max(0.005, Number(state.settings.diffThreshold) || 0.02);
-    const sec = Math.max(2, Number(state.settings.liveInterval) || 5);
+    const sec = L.interval;
     if (L.prevSig && d < th) { $('#liveInfo').textContent = `${sec}秒ごと · 変化なし · 送信 ${L.sent}回`; return; }
     L.prevSig = sig;
     const s = state.settings;
     const norm = await normalizeImage(raw, { maxSize: s.frameMaxSize || 1280, format: 'jpeg', quality: 0.82 });
     const saved = await api.files.saveImage(norm.dataUrl, 'live');
-    const ok = await sendMessage(s.livePrompt, [{ id: uid('l'), kind: 'image', dataUrl: norm.dataUrl, path: saved.path, url: saved.url, w: norm.w, h: norm.h, label: 'ライブ' }], { auto: true });
+    const ok = await sendMessage(L.prompt || s.livePrompt, [{ id: uid('l'), kind: 'image', dataUrl: norm.dataUrl, path: saved.path, url: saved.url, w: norm.w, h: norm.h, label: 'ライブ' }], { auto: true });
     if (ok) L.sent++;
     $('#liveInfo').textContent = `${sec}秒ごと · 送信 ${L.sent}回`;
+    api.bridge.emit('live', liveState());
   } catch (e) {
     toast('ライブ監視エラー: ' + e.message, 'error');
   } finally { L.inflight = false; }
 }
 
-function stopLive() {
+function stopLive(silent = false) {
   const L = state.live;
-  if (!L.active) return;
+  if (!L.active) return liveState();
   L.active = false;
   clearInterval(L.timer);
   L.timer = null;
@@ -1022,13 +1090,21 @@ function stopLive() {
   api.win.setProtected(false);
   api.capture.liveBorder(null);
   setStatus(null);
-  toast('ライブ監視を停止しました');
+  if (!silent) toast('ライブ監視を停止しました');
+  api.bridge.emit('live', liveState());
+  return liveState();
 }
 
 // ====================================================================== エクスポート
 async function exportConversation() {
   const conv = state.conv;
   if (!conv.items.length) { toast('エクスポートする会話がありません'); return; }
+  const name = (conv.title || 'conversation').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40) + '.md';
+  const p = await api.exporter.save(buildMarkdown(conv), name);
+  if (p) toast('エクスポートしました: ' + p, 'ok', 4000);
+}
+
+function buildMarkdown(conv) {
   const lines = [`# ${conv.title}`, '', `- 日時: ${new Date(conv.createdAt).toLocaleString()}`, `- 作業フォルダ: ${conv.cwd}`, conv.sessionId ? `- セッションID: ${conv.sessionId}` : '', '', '---', ''];
   for (const it of conv.items) {
     if (it.role === 'user') {
@@ -1048,9 +1124,7 @@ async function exportConversation() {
       lines.push(`<sub>$${(it.cost || 0).toFixed(4)} · ${((it.durationMs || 0) / 1000).toFixed(1)}秒</sub>`, '');
     } else if (it.role === 'error') lines.push(`> ⚠ ${it.text}`, '');
   }
-  const name = (conv.title || 'conversation').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 40) + '.md';
-  const p = await api.exporter.save(lines.filter(l => l !== null).join('\n'), name);
-  if (p) toast('エクスポートしました: ' + p, 'ok', 4000);
+  return lines.filter(l => l !== null).join('\n');
 }
 
 // ====================================================================== 設定
@@ -1133,6 +1207,31 @@ function openSettings() {
       ...scKeys.map(([k, label]) => h('div', { class: 'field' }, h('span', { text: label }),
         h('input', { type: 'text', value: (s().shortcuts || {})[k] || '', style: { width: '230px' }, onchange: (e) => set({ shortcuts: { ...s().shortcuts, [k]: e.target.value.trim() } }) }))),
     ],
+    'API': () => {
+      const status = h('div', { class: 'path', text: '確認中…' });
+      const tokenEl = h('input', { type: 'password', readonly: true, style: { width: '100%', fontFamily: 'var(--mono)' } });
+      const example = h('pre', { class: 'api-example' });
+      const refresh = async () => {
+        const info = await api.apiServer.info();
+        status.textContent = info.running ? `稼働中: ${info.url}` : (info.enabled ? `停止中（${info.error || '起動待ち'}）` : '無効');
+        status.style.color = info.running ? 'var(--ok)' : 'var(--danger)';
+        tokenEl.value = info.token || '';
+        example.textContent = `# PowerShell（<トークン> は上の「コピー」で貼り付け）\n$h = @{ Authorization = "Bearer <トークン>" }\nInvoke-RestMethod ${info.url}/state -Headers $h\nInvoke-RestMethod ${info.url}/capture/full -Method Post -Headers $h\nInvoke-RestMethod ${info.url}/chat -Method Post -Headers $h -ContentType "application/json; charset=utf-8" -Body '{"text":"この画面を説明して"}'\n\n# 付属の CLI（接続情報は ${info.file} から自動で読みます）\nnpm run cli -- capture full\nnpm run cli -- chat "この画面を説明して"`;
+      };
+      setTimeout(refresh, 0);
+      return [
+        h('p', { class: 'muted small', text: 'このパソコン内のスクリプトやツールから、キャプチャ・録画・ライブ監視・チャット・履歴・設定などすべての機能を HTTP で操作できます。127.0.0.1 でのみ待ち受け、トークンで認証します。' }),
+        sw('apiEnabled', 'ローカル API を有効にする'),
+        num('apiPort', 'ポート番号', { min: 1024, max: 65535 }),
+        h('div', { class: 'field col' }, h('div', { class: 'fl' }, h('span', { text: '状態' })), status),
+        h('div', { class: 'field col' }, h('div', { class: 'fl' }, h('span', { text: 'アクセストークン' }), h('small', { text: 'Authorization: Bearer <トークン> で送ります。他人に教えないでください。' })), tokenEl,
+          h('div', { class: 'row' },
+            h('button', { class: 'btn sm', text: '表示', onclick: (e) => { tokenEl.type = tokenEl.type === 'password' ? 'text' : 'password'; e.currentTarget.textContent = tokenEl.type === 'password' ? '表示' : '隠す'; } }),
+            h('button', { class: 'btn sm', html: icon('copy') + 'コピー', onclick: () => { api.clipboard.writeText(tokenEl.value); toast('トークンをコピーしました', 'ok'); } }),
+            h('button', { class: 'btn sm danger', html: icon('repeat') + '再発行', onclick: async () => { await api.apiServer.regenerate(); await refresh(); toast('トークンを再発行しました（古いトークンは無効になります）', 'ok'); } }))),
+        h('div', { class: 'field col' }, h('div', { class: 'fl' }, h('span', { text: '使い方の例' }), h('small', { text: 'エンドポイント一覧は GET /api、詳しくは API.md を参照' })), example),
+      ];
+    },
   };
 
   const nav = h('nav');

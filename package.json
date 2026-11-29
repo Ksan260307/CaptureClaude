@@ -5,7 +5,8 @@
   "main": "src/main/main.js",
   "scripts": {
     "start": "electron .",
-    "dev": "electron . --dev"
+    "dev": "electron . --dev",
+    "cli": "node bin/capture-claude.js"
   },
   "author": "Ksan",
   "license": "MIT",
@@ -18,5 +19,8 @@
   },
   "devDependencies": {
     "electron": "^45.5.0"
+  },
+  "bin": {
+    "capture-claude": "bin/capture-claude.js"
   }
 }

@@ -7,6 +7,7 @@
 - **映像モード**: 範囲を録画（WebM 保存）し、変化のあったフレームを時系列で抽出して添付
 - **ライブ監視**: 指定範囲を一定間隔でチェックし、変化があったときだけ自動で Claude に送信
 - **チャット**: Claude Code（[Claude Agent SDK](https://platform.claude.com/docs/en/agent-sdk/overview)）とストリーミングで対話。作業フォルダのファイル編集やコマンド実行も、許可ダイアログ付きで行えます
+- **ローカル API / CLI**: 全機能を HTTP API（127.0.0.1・トークン認証）と付属 CLI から操作可能 → [API.md](API.md)
 
 ## 必要なもの
 
@@ -121,24 +122,45 @@ API キーを使う場合は、環境変数 `ANTHROPIC_API_KEY` を設定して�
 | `Ctrl +` / `Ctrl -` / `Ctrl+0` | 文字サイズ |
 | `F1` | ショートカット一覧 |
 
+## ローカル API と CLI
+
+アプリの全機能（キャプチャ・録画・ライブ監視・注釈・チャット・ツール許可・履歴・設定・ウィンドウ操作）を、同じパソコン内のスクリプトから操作できます。
+アプリ起動中は `http://127.0.0.1:47823/api` で待ち受け、トークン（設定 › API で確認）で認証します。API での操作は画面にもそのまま反映されます。
+
+```powershell
+npm run cli -- capture full                     # 全画面をキャプチャして添付
+npm run cli -- chat "この画面のエラーの原因は？"   # 質問して回答を表示
+npm run cli -- record clip 5                    # 5秒録画して添付
+npm run cli -- events                           # リアルタイム通知を表示
+```
+
+エンドポイント一覧・リクエスト例・イベント・セキュリティは [API.md](API.md) を参照してください。
+
 ## データの保存場所
 
 - キャプチャ・録画: `ピクチャ\CaptureClaude`（設定で変更可）
-- 設定・会話履歴: `%APPDATA%\Capture Claude`
+- 設定・会話履歴・API 接続情報（`api.json`）: `%APPDATA%\Capture Claude`
 - 送信した画像・フレームは Claude Code 経由で Anthropic の API に送られます。機密情報はモザイクで隠してから送ってください。
 
 ## 構成
 
 ```
+bin/
+  capture-claude.js  ローカル API の CLI クライアント
 src/
   main/       メインプロセス（ウィンドウ・トレイ・ショートカット・IPC）
     main.js     起動・IPC
     claude.js   Claude Agent SDK のセッション管理（ストリーミング入力・許可・中断・再開）
     capture.js  スクリーンショット、範囲選択、録画ウィンドウ
+    api.js      ローカル HTTP API サーバー（認証・SSE）
+    routes.js   API エンドポイント定義
+    bridge.js   メインプロセス → 画面の RPC
+    clip.js     クリップボードの画像読み書き
     store.js    設定・履歴の保存
     icon.js     アイコン描画
   preload/    contextBridge で公開する API
   renderer/   メイン UI（チャット・添付・設定・注釈エディタ）
+    api-bridge.js  API から呼ばれる画面側の処理
   overlay/    範囲選択、録画バー、録画枠、カウントダウン
 ```
 
@@ -146,7 +168,8 @@ src/
 
 - `npm run dev` で DevTools 付きで起動
 - `CC_DEBUG=1` で Claude Code の stderr を表示
-- `CC_SELFTEST=<出力.png>`（任意で `CC_SELFTEST_JS_FILE` / `CC_SELFTEST_OVERLAY` / `CC_SELFTEST_RECORD`）で、画面を描画して PNG に保存し終了する自己テストモード
+- `CC_SELFTEST=<出力.png>`（任意で `CC_SELFTEST_JS_FILE=<script.js>`）で、画面を描画して PNG に保存し終了する自己テストモード
+- `CC_HEADLESS=1` で画面外に起動（トレイ・グローバルショートカットなし）。`CC_USER_DATA=<フォルダ>` で設定・履歴の保存先を分けられるので、API の自動テストに使えます
 
 ## 制限事項
 

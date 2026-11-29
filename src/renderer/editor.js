@@ -29,6 +29,106 @@ const Modal = {
 const COLORS = ['#e5484d', '#f5a524', '#12a594', '#3e63dd', '#8e4ec6', '#ffffff', '#111111'];
 const WIDTHS = [{ v: 3, label: '細' }, { v: 6, label: '中' }, { v: 12, label: '太' }];
 
+// ---- 注釈の描画（編集画面と API で共用） ----
+function annDrawArrow(c, x1, y1, x2, y2, w) {
+  const ang = Math.atan2(y2 - y1, x2 - x1), head = Math.max(12, w * 3.2);
+  c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2 - Math.cos(ang) * head * 0.6, y2 - Math.sin(ang) * head * 0.6); c.stroke();
+  c.beginPath(); c.moveTo(x2, y2);
+  c.lineTo(x2 - head * Math.cos(ang - Math.PI / 7), y2 - head * Math.sin(ang - Math.PI / 7));
+  c.lineTo(x2 - head * Math.cos(ang + Math.PI / 7), y2 - head * Math.sin(ang + Math.PI / 7));
+  c.closePath(); c.fill();
+}
+function annMosaic(c, canvas, x, y, w, hh) {
+  const rx = Math.round(Math.min(x, x + w)), ry = Math.round(Math.min(y, y + hh));
+  const rw = Math.round(Math.abs(w)), rh = Math.round(Math.abs(hh));
+  if (rw < 2 || rh < 2) return;
+  const block = Math.max(6, Math.round(Math.min(canvas.width, canvas.height) / 60));
+  const tmp = document.createElement('canvas');
+  tmp.width = Math.max(1, Math.ceil(rw / block)); tmp.height = Math.max(1, Math.ceil(rh / block));
+  const t = tmp.getContext('2d');
+  t.drawImage(canvas, rx, ry, rw, rh, 0, 0, tmp.width, tmp.height);
+  c.save(); c.imageSmoothingEnabled = false;
+  c.drawImage(tmp, 0, 0, tmp.width, tmp.height, rx, ry, rw, rh);
+  c.restore();
+}
+function annDrawOp(ctx, canvas, op) {
+  ctx.save();
+  ctx.strokeStyle = op.color; ctx.fillStyle = op.color; ctx.lineWidth = op.width; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  if (op.type === 'pen') {
+    ctx.beginPath();
+    op.points.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
+    ctx.stroke();
+  } else if (op.type === 'rect') {
+    ctx.strokeRect(op.x, op.y, op.w, op.h);
+  } else if (op.type === 'arrow') {
+    annDrawArrow(ctx, op.x, op.y, op.x + op.w, op.y + op.h, op.width);
+  } else if (op.type === 'mosaic') {
+    annMosaic(ctx, canvas, op.x, op.y, op.w, op.h);
+  } else if (op.type === 'text') {
+    const size = Math.max(14, op.width * 4);
+    ctx.font = `600 ${size}px "Segoe UI", "Yu Gothic UI", sans-serif`;
+    ctx.textBaseline = 'top';
+    ctx.lineWidth = Math.max(2, size / 7);
+    ctx.strokeStyle = op.color === '#ffffff' ? '#111' : '#fff';
+    op.text.split('\n').forEach((line, i) => { ctx.strokeText(line, op.x, op.y + i * size * 1.25); ctx.fillText(line, op.x, op.y + i * size * 1.25); });
+  } else if (op.type === 'crop') {
+    ctx.fillStyle = 'rgba(0,0,0,.45)';
+    const x = Math.min(op.x, op.x + op.w), y = Math.min(op.y, op.y + op.h), w = Math.abs(op.w), hh = Math.abs(op.h);
+    ctx.fillRect(0, 0, canvas.width, y); ctx.fillRect(0, y + hh, canvas.width, canvas.height - y - hh);
+    ctx.fillRect(0, y, x, hh); ctx.fillRect(x + w, y, canvas.width - x - w, hh);
+    ctx.setLineDash([8, 6]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, hh);
+  }
+  ctx.restore();
+}
+
+/**
+ * 画像に注釈を順番に適用して PNG の data URL を返す（API 用・画面操作なし）。
+ * op: { type: rect|arrow|pen|text|mosaic|crop, color?, width?, x, y, w, h }
+ *   arrow は x1,y1,x2,y2 でも可 / pen は points: [[x,y],...] / text は text と size? / 座標は画像のピクセル
+ */
+async function applyAnnotations(dataUrl, ops) {
+  const img = await loadImage(dataUrl);
+  let canvas = document.createElement('canvas');
+  canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+  let ctx = canvas.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  for (const raw of ops) {
+    const op = normalizeAnnotation(raw);
+    if (op.type === 'crop') {
+      const x = Math.max(0, Math.round(Math.min(op.x, op.x + op.w))), y = Math.max(0, Math.round(Math.min(op.y, op.y + op.h)));
+      const w = Math.min(canvas.width - x, Math.round(Math.abs(op.w))), hh = Math.min(canvas.height - y, Math.round(Math.abs(op.h)));
+      if (w < 1 || hh < 1) throw apiError(400, 'crop の範囲が画像の外です');
+      const next = document.createElement('canvas'); next.width = w; next.height = hh;
+      next.getContext('2d').drawImage(canvas, x, y, w, hh, 0, 0, w, hh);
+      canvas = next; ctx = canvas.getContext('2d');
+    } else annDrawOp(ctx, canvas, op);
+  }
+  return canvas.toDataURL('image/png');
+}
+
+function normalizeAnnotation(o) {
+  if (!o || typeof o !== 'object') throw apiError(400, 'ops の要素はオブジェクトです');
+  const types = ['rect', 'arrow', 'pen', 'text', 'mosaic', 'crop'];
+  if (!types.includes(o.type)) throw apiError(400, 'type は ' + types.join(' / ') + ' のいずれかです');
+  const op = { type: o.type, color: o.color || COLORS[0], width: Number(o.width) || 6 };
+  if (o.type === 'pen') {
+    op.points = (o.points || []).map(p => Array.isArray(p) ? { x: Number(p[0]), y: Number(p[1]) } : { x: Number(p.x), y: Number(p.y) });
+    if (op.points.length < 2) throw apiError(400, 'pen には 2 点以上の points が必要です');
+    return op;
+  }
+  if (o.type === 'text') {
+    if (!o.text) throw apiError(400, 'text には text が必要です');
+    if (o.size) op.width = Number(o.size) / 4;
+    return { ...op, x: Number(o.x) || 0, y: Number(o.y) || 0, text: String(o.text) };
+  }
+  if (o.x1 != null) return { ...op, x: Number(o.x1), y: Number(o.y1), w: Number(o.x2) - Number(o.x1), h: Number(o.y2) - Number(o.y1) };
+  // rect / mosaic / crop / arrow: (x, y) から幅 w・高さ h（width は線の太さ）
+  if (o.w == null || o.h == null) throw apiError(400, `${o.type} には x, y, w, h が必要です`);
+  return { ...op, x: Number(o.x) || 0, y: Number(o.y) || 0, w: Number(o.w), h: Number(o.h) };
+}
+
+function apiError(status, message) { const e = new Error(message); e.status = status; return e; }
+
 function openImageEditor(dataUrl, { title = '画像を編集', onSave } = {}) {
   let base = null;
   let ops = [];
@@ -79,56 +179,7 @@ function openImageEditor(dataUrl, { title = '画像を編集', onSave } = {}) {
     info.textContent = `${img.width} × ${img.height}px`;
   }
 
-  function drawArrow(c, x1, y1, x2, y2, w) {
-    const ang = Math.atan2(y2 - y1, x2 - x1), head = Math.max(12, w * 3.2);
-    c.beginPath(); c.moveTo(x1, y1); c.lineTo(x2 - Math.cos(ang) * head * 0.6, y2 - Math.sin(ang) * head * 0.6); c.stroke();
-    c.beginPath(); c.moveTo(x2, y2);
-    c.lineTo(x2 - head * Math.cos(ang - Math.PI / 7), y2 - head * Math.sin(ang - Math.PI / 7));
-    c.lineTo(x2 - head * Math.cos(ang + Math.PI / 7), y2 - head * Math.sin(ang + Math.PI / 7));
-    c.closePath(); c.fill();
-  }
-  function mosaic(c, x, y, w, hh) {
-    const rx = Math.round(Math.min(x, x + w)), ry = Math.round(Math.min(y, y + hh));
-    const rw = Math.round(Math.abs(w)), rh = Math.round(Math.abs(hh));
-    if (rw < 2 || rh < 2) return;
-    const block = Math.max(6, Math.round(Math.min(canvas.width, canvas.height) / 60));
-    const tmp = document.createElement('canvas');
-    tmp.width = Math.max(1, Math.ceil(rw / block)); tmp.height = Math.max(1, Math.ceil(rh / block));
-    const t = tmp.getContext('2d');
-    t.drawImage(canvas, rx, ry, rw, rh, 0, 0, tmp.width, tmp.height);
-    c.save(); c.imageSmoothingEnabled = false;
-    c.drawImage(tmp, 0, 0, tmp.width, tmp.height, rx, ry, rw, rh);
-    c.restore();
-  }
-  function drawOp(op) {
-    ctx.save();
-    ctx.strokeStyle = op.color; ctx.fillStyle = op.color; ctx.lineWidth = op.width; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-    if (op.type === 'pen') {
-      ctx.beginPath();
-      op.points.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y)));
-      ctx.stroke();
-    } else if (op.type === 'rect') {
-      ctx.strokeRect(op.x, op.y, op.w, op.h);
-    } else if (op.type === 'arrow') {
-      drawArrow(ctx, op.x, op.y, op.x + op.w, op.y + op.h, op.width);
-    } else if (op.type === 'mosaic') {
-      mosaic(ctx, op.x, op.y, op.w, op.h);
-    } else if (op.type === 'text') {
-      const size = Math.max(14, op.width * 4);
-      ctx.font = `600 ${size}px "Segoe UI", "Yu Gothic UI", sans-serif`;
-      ctx.textBaseline = 'top';
-      ctx.lineWidth = Math.max(2, size / 7);
-      ctx.strokeStyle = op.color === '#ffffff' ? '#111' : '#fff';
-      op.text.split('\n').forEach((line, i) => { ctx.strokeText(line, op.x, op.y + i * size * 1.25); ctx.fillText(line, op.x, op.y + i * size * 1.25); });
-    } else if (op.type === 'crop') {
-      ctx.fillStyle = 'rgba(0,0,0,.45)';
-      const x = Math.min(op.x, op.x + op.w), y = Math.min(op.y, op.y + op.h), w = Math.abs(op.w), hh = Math.abs(op.h);
-      ctx.fillRect(0, 0, canvas.width, y); ctx.fillRect(0, y + hh, canvas.width, canvas.height - y - hh);
-      ctx.fillRect(0, y, x, hh); ctx.fillRect(x + w, y, canvas.width - x - w, hh);
-      ctx.setLineDash([8, 6]); ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(x, y, w, hh);
-    }
-    ctx.restore();
-  }
+  function drawOp(op) { annDrawOp(ctx, canvas, op); }
   function render(preview) {
     if (!base) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);

@@ -26,8 +26,22 @@ contextBridge.exposeInMainWorld('api', {
     region: inv('capture:region'), full: inv('capture:full'), repeat: inv('capture:repeat'),
     listWindows: inv('capture:listWindows'), window: inv('capture:window'), stopRecord: inv('capture:stopRecord'),
     grabRegion: inv('capture:grabRegion'), liveBorder: inv('capture:liveBorder'),
-    onImage: on('capture:image'), onVideo: on('capture:video'),
   },
+  // メインプロセス（ローカル API など）から画面の機能を呼び出すための RPC
+  bridge: {
+    onCall: (fn) => ipcRenderer.on('bridge:call', async (_e, { id, method, params }) => {
+      try {
+        const result = await fn(method, params || {});
+        if (result && result.__error) ipcRenderer.send('bridge:reply', { id, ok: false, error: result.__error.message, status: result.__error.status });
+        else ipcRenderer.send('bridge:reply', { id, ok: true, result: result === undefined ? null : result });
+      } catch (e) {
+        ipcRenderer.send('bridge:reply', { id, ok: false, error: String((e && e.message) || e), status: (e && e.status) || 500 });
+      }
+    }),
+    ready: () => ipcRenderer.send('bridge:ready'),
+    emit: (type, data) => ipcRenderer.send('bridge:event', { type, data }),
+  },
+  apiServer: { info: inv('apiServer:info'), regenerate: inv('apiServer:regenerate') },
   files: {
     saveImage: inv('files:saveImage'), openFolder: inv('files:openFolder'), showItem: inv('files:showItem'),
     openPath: inv('files:openPath'), captureDir: inv('files:captureDir'),
