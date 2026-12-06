@@ -1,8 +1,10 @@
 'use strict';
 // 画像ファイルを使わずにアプリアイコンを描画する（ファインダー枠＋中央の点）
+// iconPixels は Electron なしでも動く（scripts/make-icon.js で .ico を作るのに使う）
 const { nativeImage } = require('electron');
 
-function drawIcon(size, { recording = false } = {}) {
+/** BGRA のピクセル列を返す */
+function iconPixels(size, { recording = false } = {}) {
   const buf = Buffer.alloc(size * size * 4);
   const bg = recording ? [0x3b, 0x3b, 0xe5] : [0xd9, 0x5b, 0x6c]; // BGR: 赤 / インディゴ系
   const r = size * 0.22; // 角丸半径
@@ -35,7 +37,11 @@ function drawIcon(size, { recording = false } = {}) {
       else setPx(x, y, bg[0], bg[1], bg[2], 255);
     }
   }
-  return nativeImage.createFromBitmap(buf, { width: size, height: size });
+  return buf;
+}
+
+function drawIcon(size, opts) {
+  return nativeImage.createFromBitmap(iconPixels(size, opts), { width: size, height: size });
 }
 
 function appIcon() {
@@ -47,4 +53,4 @@ function trayIcon(recording = false) {
   return drawIcon(32, { recording });
 }
 
-module.exports = { drawIcon, appIcon, trayIcon };
+module.exports = { iconPixels, drawIcon, appIcon, trayIcon };
