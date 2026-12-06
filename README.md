@@ -15,7 +15,22 @@
 - Node.js 18 以降
 - Claude Code へのログイン（Claude のサブスクリプション）または `ANTHROPIC_API_KEY`
 
-## セットアップと起動
+## インストール（おすすめ）
+
+`dist\CaptureClaude-Setup-1.0.0.exe` をダブルクリックすると、そのままインストールされて起動します（管理者権限は不要）。
+デスクトップとスタートメニューに **Capture Claude** のショートカットができるので、次回からはそこから起動できます。
+アンインストールは Windows の「設定 › アプリ › インストールされているアプリ」から行えます（設定・会話履歴は残ります）。
+
+インストーラー（約 250MB）はソースから次のコマンドで作れます。Claude Code 本体を同梱するため、数分かかります:
+
+```powershell
+npm install
+npm run dist
+```
+
+インストールせずに使う場合は `npm run dist:dir` で `dist\win-unpacked\Capture Claude.exe` ができます（フォルダごと好きな場所に置いて実行できます）。
+
+## ソースから起動（開発用）
 
 ```powershell
 npm install
@@ -147,6 +162,9 @@ npm run cli -- events                           # リアルタイム通知を表
 ```
 bin/
   capture-claude.js  ローカル API の CLI クライアント
+build/        インストーラー用アイコン（npm run icon で再生成）
+scripts/
+  make-icon.js  アプリのアイコンを .ico / .png に書き出す
 src/
   main/       メインプロセス（ウィンドウ・トレイ・ショートカット・IPC）
     main.js     起動・IPC
@@ -173,6 +191,7 @@ src/
 
 ## 制限事項
 
-- インストーラーの作成（パッケージング）は未設定です。`npm start` で起動してください
+- インストーラーにはコード署名をしていません。ほかの PC に配って実行すると、Windows SmartScreen の警告（「詳細情報 › 実行」で起動可）が出ることがあります
+- 付属 CLI（`npm run cli`）はソースのフォルダで Node.js から使います。インストール版だけの環境では HTTP API を直接呼んでください
 - 映像は Claude に動画として渡すのではなく、抽出したフレーム画像（1 回最大 20 枚）として送ります
 - 最小化されたウィンドウはウィンドウキャプチャできません

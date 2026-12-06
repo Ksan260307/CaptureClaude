@@ -1,12 +1,16 @@
 {
   "name": "capture-claude",
+  "productName": "Capture Claude",
   "version": "1.0.0",
   "description": "画面をキャプチャしながら Claude Code と対話できるデスクトップアプリ",
   "main": "src/main/main.js",
   "scripts": {
     "start": "electron .",
     "dev": "electron . --dev",
-    "cli": "node bin/capture-claude.js"
+    "cli": "node bin/capture-claude.js",
+    "icon": "node scripts/make-icon.js",
+    "dist": "electron-builder --win nsis",
+    "dist:dir": "electron-builder --win dir"
   },
   "author": "Ksan",
   "license": "MIT",
@@ -18,9 +22,42 @@
     "marked": "^18.3.0"
   },
   "devDependencies": {
-    "electron": "^45.5.0"
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0"
   },
   "bin": {
     "capture-claude": "bin/capture-claude.js"
+  },
+  "build": {
+    "appId": "com.captureclaude.app",
+    "productName": "Capture Claude",
+    "copyright": "Copyright © 2026 Ksan",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "asarUnpack": [
+      "node_modules/@anthropic-ai/claude-agent-sdk-*/**"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "shortcutName": "Capture Claude",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "CaptureClaude-Setup-${version}.${ext}"
+    }
   }
 }

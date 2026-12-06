@@ -49,7 +49,7 @@ function cleanEnv() {
 function findClaudeExecutable(appRoot) {
   const candidates = [
     path.join(appRoot, 'node_modules', '@anthropic-ai', `claude-agent-sdk-${process.platform}-${process.arch}`, process.platform === 'win32' ? 'claude.exe' : 'claude'),
-  ];
+  ].map(p => p.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2')); // インストール版: asar 内の exe は実行できないため展開先を使う
   return candidates.find(p => fs.existsSync(p)) || 'claude';
 }
 
